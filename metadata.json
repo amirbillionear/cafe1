@@ -1,0 +1,6 @@
+{
+  "name": "Nocturne — Cold Brew Coffee",
+  "description": "Full-screen product hero slider for Nocturne cold brew coffee featuring Night Brew, Cold Cream, and Caramel Dusk.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
