@@ -1,5 +1,53 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "RokhFaNum";
+  src: url("/fonts/RokhFaNum-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Morabba";
+  src: url("/fonts/Morabba-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Morabba";
+  src: url("/fonts/Morabba-Black.woff2") format("woff2");
+  font-weight: 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ModamFaNumWeb";
+  src: url("/fonts/ModamFaNumWeb-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ModamFaNumWeb";
+  src: url("/fonts/ModamFaNumWeb-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "ModamFaNumWeb";
+  src: url("/fonts/ModamFaNumWeb-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 html,
 body {
   height: 100%;
@@ -7,7 +55,7 @@ body {
   padding: 0;
   overflow: hidden;
   background: #04070e;
-  font-family: Inter, system-ui, sans-serif;
+  font-family: "ModamFaNumWeb", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -25,6 +73,7 @@ body {
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
+  contain: strict;
   --u: 1px;
   --ox: 0px;
   --oy: 0px;
@@ -52,14 +101,14 @@ body {
   position: absolute;
   inset: 0;
   background: var(--stage);
-  visibility: hidden;
   opacity: 0;
-  z-index: 1;
+  z-index: 0;
   pointer-events: none;
+  contain: layout style paint;
+  backface-visibility: hidden;
 }
 
 .slide.is-on {
-  visibility: visible;
   opacity: 1;
   z-index: 2;
   pointer-events: auto;
@@ -73,10 +122,12 @@ body {
   height: calc(900 * var(--u));
   overflow: hidden;
   pointer-events: none;
+  contain: strict;
 }
 
 .art::after {
   content: "";
+  display: none;
   position: absolute;
   inset: 0;
   z-index: 3;
@@ -88,43 +139,43 @@ body {
     linear-gradient(0deg, var(--stage) 0%, transparent var(--mb));
 }
 
+.hero.gx .art::after,
+.hero.gy .art::after,
+.hero.sm .art::after {
+  display: block;
+}
+
 .mv {
   position: relative;
   width: 100%;
   height: 100%;
-  will-change: transform, opacity;
+  will-change: transform;
+  backface-visibility: hidden;
+  transform: translate3d(0, 0, 0);
 }
 
-.mv.ghost {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.mv > img.plate {
+.mv > img.plate,
+.mv > img.mir,
+.mv > img.seam {
   display: block;
   width: 100%;
   height: 100%;
-  aspect-ratio: 2048 / 1280;
   object-fit: cover;
   object-position: 50% 0;
-}
-
-.mir {
-  position: absolute;
-  top: 0;
-  width: 100%;
-  height: 100%;
-  background: var(--img) 50% 0 / 100% auto no-repeat;
-  transform: scaleX(-1);
   pointer-events: none;
 }
 
-.mir.l {
+.mv > img.mir {
+  position: absolute;
+  top: 0;
+  transform: scaleX(-1) translateZ(0);
+}
+
+.mv > img.mir.l {
   right: 100%;
 }
 
-.mir.r {
+.mv > img.mir.r {
   left: 100%;
 }
 
@@ -134,10 +185,11 @@ body {
   top: 0;
   width: 100%;
   height: 90%;
-  transform: translateY(var(--vy)) scale(var(--vs));
+  transform: translateY(var(--vy)) scale(var(--vs)) translateZ(0);
   transform-origin: 50% 0;
   opacity: 0;
   pointer-events: none;
+  backface-visibility: hidden;
 }
 
 .vid.on {
@@ -154,17 +206,13 @@ body {
   display: block;
 }
 
-.vid video,
-.vid canvas {
+.vid video {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: fill;
   display: block;
-}
-
-.vid video {
   opacity: 0;
 }
 
@@ -172,13 +220,13 @@ body {
   opacity: 1;
 }
 
-.seam {
+.mv > img.seam {
   position: absolute;
   inset: 0;
-  pointer-events: none;
-  background: var(--img) 0 0 / 100% auto no-repeat;
   -webkit-mask-image: linear-gradient(180deg, transparent 77.4%, #000 90%);
   mask-image: linear-gradient(180deg, transparent 77.4%, #000 90%);
+  clip-path: inset(77.4% 0 0 0);
+  transform: translateZ(0);
 }
 
 .copy {
@@ -193,28 +241,28 @@ body {
   text-align: center;
   color: var(--ink);
   will-change: transform, opacity;
+  backface-visibility: hidden;
+  contain: layout style;
 }
 
 .copy.ghost {
   pointer-events: none;
+  opacity: 0;
 }
 
 .pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: calc(43 * var(--u));
-  padding: 0 calc(19 * var(--u)) 0 calc(20.5 * var(--u));
+  height: calc(42 * var(--u));
+  padding: 0 calc(22 * var(--u));
   border: calc(1.6 * var(--u)) solid var(--pill);
   border-radius: 999px;
   color: var(--pill);
-  font-family: 'Archivo', sans-serif;
-  font-weight: 760;
-  font-stretch: 115%;
-  font-variation-settings: "wdth" 115;
-  font-size: calc(15.4 * var(--u));
-  letter-spacing: 0.13em;
-  text-transform: uppercase;
+  font-family: "Morabba", "ModamFaNumWeb", sans-serif;
+  font-weight: 700;
+  font-size: calc(15 * var(--u));
+  letter-spacing: 0;
   white-space: nowrap;
   line-height: 1;
   box-sizing: border-box;
@@ -222,14 +270,11 @@ body {
 
 .head {
   margin: calc(12 * var(--u)) 0 0;
-  font-family: 'Archivo', sans-serif;
+  font-family: "Morabba", "ModamFaNumWeb", sans-serif;
   font-weight: 900;
-  font-stretch: 112%;
-  font-variation-settings: "wdth" 112;
-  font-size: calc(83 * var(--u));
-  line-height: calc(71 * var(--u));
-  letter-spacing: -0.005em;
-  text-transform: uppercase;
+  font-size: calc(78 * var(--u));
+  line-height: calc(78 * var(--u));
+  letter-spacing: 0;
 }
 
 .head span {
@@ -238,11 +283,12 @@ body {
 }
 
 .body {
-  margin: calc(8 * var(--u)) 0 0;
-  font-family: Inter, system-ui, sans-serif;
+  margin: calc(10 * var(--u)) 0 0;
+  font-family: "ModamFaNumWeb", system-ui, sans-serif;
   font-weight: 400;
   font-size: calc(16 * var(--u));
-  line-height: calc(24 * var(--u));
+  line-height: calc(25 * var(--u));
+  letter-spacing: 0;
   color: var(--muted);
 }
 
@@ -251,7 +297,7 @@ body {
 }
 
 .actions {
-  margin-top: calc(17 * var(--u));
+  margin-top: calc(16 * var(--u));
   display: flex;
   align-items: center;
   justify-content: center;
@@ -262,12 +308,13 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: calc(152 * var(--u));
+  width: calc(156 * var(--u));
   height: calc(45 * var(--u));
   border-radius: 999px;
-  font-family: Inter, system-ui, sans-serif;
-  font-weight: 550;
-  font-size: calc(13.6 * var(--u));
+  font-family: "ModamFaNumWeb", system-ui, sans-serif;
+  font-weight: 500;
+  font-size: calc(14 * var(--u));
+  letter-spacing: 0;
   text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
@@ -296,7 +343,7 @@ body {
   color: var(--lineInk);
 }
 
-/* Fixed UI */
+/* Fixed RTL UI */
 .nav {
   position: absolute;
   top: 0;
@@ -325,12 +372,12 @@ body {
 
 .logo {
   position: absolute;
-  left: calc(112 * var(--nu));
-  top: calc(25 * var(--nu));
-  font-family: 'Newsreader', Georgia, serif;
-  font-weight: 600;
-  font-size: calc(31.6 * var(--nu));
-  letter-spacing: -0.01em;
+  right: calc(112 * var(--nu));
+  top: calc(22 * var(--nu));
+  font-family: "RokhFaNum", "Morabba", serif;
+  font-weight: 700;
+  font-size: calc(32 * var(--nu));
+  letter-spacing: 0;
   line-height: 1.1;
   text-decoration: none;
   white-space: nowrap;
@@ -339,30 +386,31 @@ body {
 .links {
   position: absolute;
   left: 50%;
-  transform: translateX(calc(-174 * var(--nu)));
+  transform: translateX(-50%);
   top: calc(30.5 * var(--nu));
   display: flex;
   align-items: center;
-  gap: calc(44 * var(--nu));
+  gap: calc(34 * var(--nu));
 }
 
 .links a {
-  font-family: Inter, system-ui, sans-serif;
-  font-weight: 400;
-  font-size: calc(13.5 * var(--nu));
+  font-family: "ModamFaNumWeb", system-ui, sans-serif;
+  font-weight: 500;
+  font-size: calc(13.8 * var(--nu));
+  letter-spacing: 0;
   text-decoration: none;
-  opacity: 0.96;
+  opacity: 0.94;
   transition: opacity 0.25s ease;
   white-space: nowrap;
 }
 
 .links a:hover {
-  opacity: 0.7;
+  opacity: 0.68;
 }
 
 .search-btn {
   position: absolute;
-  right: calc(190 * var(--nu));
+  left: calc(216 * var(--nu));
   top: calc(29 * var(--nu));
   width: calc(20 * var(--nu));
   height: calc(20 * var(--nu));
@@ -396,22 +444,26 @@ body {
 
 .cart {
   position: absolute;
-  right: calc(102 * var(--nu));
+  left: calc(102 * var(--nu));
   top: calc(22 * var(--nu));
-  width: calc(68 * var(--nu));
-  height: calc(33 * var(--nu));
+  min-width: calc(92 * var(--nu));
+  height: calc(34 * var(--nu));
+  padding: 0 calc(16 * var(--nu));
   border-radius: 999px;
   background: #cd9f6e;
   color: #16100a !important;
-  font-family: Inter, system-ui, sans-serif;
-  font-weight: 500;
-  font-size: calc(14.4 * var(--nu));
+  font-family: "ModamFaNumWeb", system-ui, sans-serif;
+  font-weight: 700;
+  font-size: calc(13.8 * var(--nu));
+  letter-spacing: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   text-decoration: none;
+  white-space: nowrap;
   overflow: visible;
   cursor: pointer;
+  box-sizing: border-box;
   transition: filter 0.25s ease;
 }
 
@@ -421,7 +473,7 @@ body {
 
 .badge {
   position: absolute;
-  right: -6px;
+  left: -6px;
   top: -6px;
   height: 19px;
   min-width: 19px;
@@ -429,7 +481,7 @@ body {
   border-radius: 999px;
   background: #fbf7f1;
   color: #16100a;
-  font-family: Inter, system-ui, sans-serif;
+  font-family: "ModamFaNumWeb", system-ui, sans-serif;
   font-weight: 700;
   font-size: 11px;
   line-height: 19px;
@@ -482,7 +534,9 @@ body {
   left: 50%;
   transform: translateX(-50%);
   top: calc(var(--oy) + 843 * var(--u));
+  direction: ltr;
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: calc(8 * var(--u));
   z-index: 5;
@@ -520,6 +574,8 @@ body {
   background-repeat: no-repeat;
   filter: drop-shadow(0 14px 18px rgba(0, 0, 0, .28));
   will-change: transform, opacity;
+  backface-visibility: hidden;
+  contain: layout style paint;
 }
 
 /* Mobile / small layout */
@@ -528,15 +584,20 @@ body {
 }
 
 .hero.sm .logo {
-  left: 16px;
+  right: 16px;
+  left: auto;
 }
 
 .hero.sm .cart {
-  right: 16px;
+  left: 16px;
+  right: auto;
+  min-width: 78px;
+  padding: 0 13px;
 }
 
 .hero.sm .search-btn {
-  right: calc(16px + 68 * var(--nu) + 18px);
+  left: calc(16px + 94 * var(--nu) + 12px);
+  right: auto;
 }
 
 .hero.sm .copy {
@@ -549,19 +610,19 @@ body {
 .hero.sm .pill {
   height: 34px;
   font-size: 12.5px;
-  padding: 0 15px 0 16px;
+  padding: 0 16px;
   border-width: 1.4px;
 }
 
 .hero.sm .head {
-  font-size: min(84px, 12.6vw);
-  line-height: 0.86;
-  margin-top: 14px;
+  font-size: min(74px, 11.8vw);
+  line-height: 1.05;
+  margin-top: 12px;
 }
 
 .hero.sm .body {
-  font-size: 15px;
-  line-height: 22px;
+  font-size: 14.5px;
+  line-height: 23px;
   max-width: 30em;
 }
 
@@ -578,7 +639,7 @@ body {
   height: 44px;
   width: auto;
   padding: 0 24px;
-  font-size: 14.5px;
+  font-size: 14px;
 }
 
 .hero.sm .btn.line {

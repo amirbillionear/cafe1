@@ -1,71 +1,65 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X, Plus, Minus, ArrowRight, Check } from 'lucide-react';
-import { SLIDES, type SlideSpec } from './slides';
+import { X, Plus, Minus, ArrowLeft, Check } from 'lucide-react';
+import {
+  cacheVideoToMemory,
+  getCachedVideoBlobUrl,
+  tryGetDiskCachedVideoBlobUrl,
+} from './assetCache';
+import { CAFE_CATEGORIES, SLIDES, formatToman, type SlideSpec } from './slides';
 
-type OverlayKind = 'cart' | 'search' | 'learn' | 'story' | 'contact' | 'journal' | null;
+type OverlayKind = 'cart' | 'search' | 'learn' | 'menu' | null;
 
-// Switch physics constants (measured frame by frame from reference reel)
-const K = 2302;
-const P = 2.4;
-const OLD_COPY = 1.13;
-const A = 214;
-const T0 = 0.533;
-const TAU = 0.197;
-const CAP = 900;
-const IN_ART = 0.47;
-const F0 = 0.18;
-const F1 = 0.82;
-const END = 1.7;
-const V0 = 750;
-const KS = 0.07;
+// Pure GPU-compositor WAAPI slide switch timings
+const TRANSITION_MS = 920;
+const DISSOLVE_MS = 740;
+const OUT_MS = 680;
+const OUT_DIST = 1040;
+const IN_DIST = 540;
+const IN_ART_RATIO = 0.52;
 const AUTOPLAY_MS = 4500;
-const STEP_COOLDOWN_MS = 1100;
-const STEP_QUEUE_MAX_AGE_MS = 1600;
+const STEP_COOLDOWN_MS = 820;
+const STEP_QUEUE_MAX_AGE_MS = 1400;
 
-function smoothstep(x: number): number {
-  const c = Math.max(0, Math.min(1, x));
-  return c * c * (3 - 2 * c);
-}
-
-interface SwitchState {
+interface ActiveTransition {
   oldIdx: number;
   newIdx: number;
-  dir: 1 | -1;
-  carry: number;
-  startTime: number;
-  rafId: number;
-  navSwitched: boolean;
-  lastSignedIx: number;
-  oldArtGhosts: HTMLElement[];
-  oldCopyGhosts: HTMLElement[];
-  newArtGhosts: HTMLElement[];
-  newCopyGhosts: HTMLElement[];
+  anims: Animation[];
+  navTimer: number;
+  endTimer: number;
+  copyGhost: HTMLElement | null;
+}
+
+interface CatalogItem {
+  id: string;
+  name: string;
+  subtitle: string;
+  priceToman: number;
+  slideIdx?: number;
 }
 
 export default function App() {
   const heroRef = useRef<HTMLElement | null>(null);
   const slideRefs = useRef<(HTMLElement | null)[]>([]);
-  const artRefs = useRef<(HTMLDivElement | null)[]>([]);
   const mvRefs = useRef<(HTMLDivElement | null)[]>([]);
   const plateRefs = useRef<(HTMLImageElement | null)[]>([]);
-  const vidBoxRefs = useRef<(HTMLDivElement | null)[]>([]);
   const preImgRefs = useRef<(HTMLImageElement | null)[]>([]);
+  const vidBoxRefs = useRef<(HTMLDivElement | null)[]>([]);
   const videoRefs = useRef<(HTMLVideoElement | null)[]>([]);
   const copyRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const copyGhostRefs = useRef<(HTMLElement | null)[]>([null, null, null]);
+  const dashRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const cartRef = useRef<HTMLAnchorElement | null>(null);
   const badgeRef = useRef<HTMLSpanElement | null>(null);
 
   const curRef = useRef(0);
   const uRef = useRef(1);
   const reducedMotionRef = useRef(false);
-  const switchRef = useRef<SwitchState | null>(null);
+  const transitionRef = useRef<ActiveTransition | null>(null);
   const autoplayTimerRef = useRef<number | null>(null);
-  const warmStartedRef = useRef(false);
-  const warmedRef = useRef<boolean[]>([false, false, false]);
+  const cacheWarmStartedRef = useRef(false);
   const clipActiveRef = useRef<boolean[]>([false, false, false]);
   const clipEndedRef = useRef<boolean[]>([false, false, false]);
 
-  // Step input queue / wheel state
   const lastStepAtRef = useRef(-Infinity);
   const queuedStepRef = useRef<{ dir: 1 | -1; at: number } | null>(null);
   const queueTimerRef = useRef<number | null>(null);
@@ -80,14 +74,41 @@ export default function App() {
   const [activeDash, setActiveDash] = useState(0);
   const [cartCounts, setCartCounts] = useState<Record<string, number>>({});
   const [overlay, setOverlay] = useState<OverlayKind>(null);
+  const [activeCategoryId, setActiveCategoryId] = useState<string>(CAFE_CATEGORIES[0].id);
   const [searchQuery, setSearchQuery] = useState('');
   const [checkoutDone, setCheckoutDone] = useState(false);
-  const [contactSent, setContactSent] = useState(false);
 
   const overlayOpenRef = useRef(false);
   useEffect(() => {
     overlayOpenRef.current = overlay !== null;
   }, [overlay]);
+
+  const catalogItems = useMemo<CatalogItem[]>(() => {
+    const map = new Map<string, CatalogItem>();
+    for (const s of SLIDES) {
+      map.set(s.id, {
+        id: s.id,
+        name: `کُلد برو ${s.name}`,
+        subtitle: `${s.packLabel} · ${s.pill}`,
+        priceToman: s.priceToman,
+        slideIdx: SLIDES.findIndex((item) => item.id === s.id),
+      });
+    }
+    for (const cat of CAFE_CATEGORIES) {
+      for (const item of cat.items) {
+        if (!map.has(item.id)) {
+          map.set(item.id, {
+            id: item.id,
+            name: item.name,
+            subtitle: `${cat.label} · ${item.description}`,
+            priceToman: item.priceToman,
+            slideIdx: item.slideIdx,
+          });
+        }
+      }
+    }
+    return Array.from(map.values());
+  }, []);
 
   const totalCartCount = useMemo(
     () => Object.values(cartCounts).reduce((sum, n) => sum + n, 0),
@@ -95,7 +116,6 @@ export default function App() {
   );
   const prevCartCountRef = useRef(0);
 
-  // Precomputed immutable CSS variable objects per slide so React never overwrites imperative styles
   const slideStyles = useMemo(
     () =>
       SLIDES.map(
@@ -109,7 +129,6 @@ export default function App() {
             '--fillInk': s.colors.fillInk,
             '--line': s.colors.line,
             '--lineInk': s.colors.lineInk,
-            '--img': `url("${s.plateUrl}")`,
           }) as React.CSSProperties
       ),
     []
@@ -127,7 +146,6 @@ export default function App() {
     []
   );
 
-  // Fit 1440x900 design frame to viewport
   const fit = useCallback(() => {
     const hero = heroRef.current;
     if (!hero) return;
@@ -173,6 +191,43 @@ export default function App() {
     hero.classList.toggle('gy', oy > 0.5);
   }, []);
 
+  const setSlideActiveAttrs = useCallback((idx: number, active: boolean) => {
+    const s = slideRefs.current[idx] as (HTMLElement & { inert: boolean }) | null;
+    if (!s) return;
+    s.inert = !active;
+    if (active) {
+      s.removeAttribute('aria-hidden');
+    } else {
+      s.setAttribute('aria-hidden', 'true');
+    }
+  }, []);
+
+  const syncDashDom = useCallback((activeIdx: number) => {
+    for (let i = 0; i < SLIDES.length; i++) {
+      const d = dashRefs.current[i];
+      if (d) d.setAttribute('aria-selected', String(i === activeIdx));
+    }
+  }, []);
+
+  const ensureCopyGhost = useCallback((idx: number): HTMLElement | null => {
+    const existing = copyGhostRefs.current[idx];
+    if (existing) return existing;
+    const slide = slideRefs.current[idx];
+    const copy = copyRefs.current[idx];
+    if (!slide || !copy) return null;
+
+    const clone = copy.cloneNode(true) as HTMLElement;
+    clone.classList.add('ghost');
+    clone.setAttribute('aria-hidden', 'true');
+    (clone as HTMLElement & { inert: boolean }).inert = true;
+    clone.style.opacity = '0';
+    clone.querySelectorAll('[alt]').forEach((el) => el.setAttribute('alt', ''));
+    clone.querySelectorAll('a, button').forEach((el) => el.setAttribute('tabindex', '-1'));
+    slide.appendChild(clone);
+    copyGhostRefs.current[idx] = clone;
+    return clone;
+  }, []);
+
   const stopClip = useCallback((idx: number) => {
     clipActiveRef.current[idx] = false;
     clipEndedRef.current[idx] = false;
@@ -187,252 +242,186 @@ export default function App() {
     }
   }, []);
 
-  const startClip = useCallback((idx: number) => {
+  const showBeforeStill = useCallback((idx: number) => {
     if (reducedMotionRef.current) return;
     const vidBox = vidBoxRefs.current[idx];
     const video = videoRefs.current[idx];
-    if (!vidBox || !video) return;
+    if (vidBox) vidBox.classList.add('on');
+    if (video) video.classList.remove('on');
+  }, []);
 
-    clipActiveRef.current[idx] = true;
-    clipEndedRef.current[idx] = false;
+  const warmAllAssetsInCache = useCallback(() => {
+    if (cacheWarmStartedRef.current) return;
+    cacheWarmStartedRef.current = true;
 
-    vidBox.classList.add('on');
-    video.classList.remove('on');
-    try {
-      video.currentTime = 0;
-    } catch {
-      // ignore if metadata not loaded yet
-    }
-    video.defaultPlaybackRate = 1.5;
-    video.playbackRate = 1.5;
+    const scheduleIdle =
+      typeof window.requestIdleCallback === 'function'
+        ? window.requestIdleCallback
+        : (cb: () => void) => window.setTimeout(cb, 120);
 
-    let frameShown = false;
-    const revealVideo = () => {
-      if (frameShown || !clipActiveRef.current[idx]) return;
-      frameShown = true;
-      video.classList.add('on');
-    };
-
-    const videoAny = video as HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: () => void) => number;
-    };
-
-    if (typeof videoAny.requestVideoFrameCallback === 'function') {
-      videoAny.requestVideoFrameCallback(() => revealVideo());
-    }
-
-    const onPlaying = () => {
-      if (typeof videoAny.requestVideoFrameCallback !== 'function') {
-        revealVideo();
-      } else {
-        // Fallback safety in case rVFC didn't fire synchronously
-        window.setTimeout(revealVideo, 48);
-      }
-      if (idx === 0 && !warmStartedRef.current) {
-        warmStartedRef.current = true;
-        void (async () => {
-          for (const targetIdx of [1, 2]) {
-            if (curRef.current === targetIdx || warmedRef.current[targetIdx]) continue;
-            const v = videoRefs.current[targetIdx];
-            if (!v) continue;
-            warmedRef.current[targetIdx] = true;
-            try {
-              v.muted = true;
-              v.playbackRate = 1;
-              await v.play();
-              await new Promise((r) => window.setTimeout(r, 120));
-              if (curRef.current === targetIdx || clipActiveRef.current[targetIdx]) continue;
-              v.pause();
-              v.currentTime = 0;
-            } catch {
-              // ignore warm-up errors
-            }
-          }
-        })();
-      }
-    };
-
-    video.addEventListener('playing', onPlaying, { once: true });
-    video.onended = () => {
-      if (clipActiveRef.current[idx]) {
-        clipEndedRef.current[idx] = true;
-      }
-    };
-
-    video.play().catch(() => {
-      // Fallback if autoplay blocked
+    scheduleIdle(() => {
+      ensureCopyGhost(0);
+      ensureCopyGhost(1);
+      ensureCopyGhost(2);
     });
-  }, []);
 
-  const removeGhosts = useCallback((ghosts: HTMLElement[]) => {
-    for (const g of ghosts) {
-      g.remove();
-    }
-  }, []);
+    // Decode all plate and before-still <img> elements currently in the DOM
+    void Promise.allSettled([
+      ...plateRefs.current.map((img) => (img?.decode ? img.decode().catch(() => {}) : Promise.resolve())),
+      ...preImgRefs.current.map((img) => (img?.decode ? img.decode().catch(() => {}) : Promise.resolve())),
+    ]);
 
-  const createPlateGhosts = useCallback((idx: number): HTMLElement[] => {
-    const art = artRefs.current[idx];
-    const plate = plateRefs.current[idx];
-    const vidBox = vidBoxRefs.current[idx];
-    const preImg = preImgRefs.current[idx];
-    const video = videoRefs.current[idx];
-    if (!art || !plate) return [];
+    // Pre-fetch videos into CacheStorage + RAM Blob URLs and pre-bind idle slides so switches never demux mid-animation
+    void (async () => {
+      for (let i = 0; i < SLIDES.length; i++) {
+        const blobUrl = await cacheVideoToMemory(SLIDES[i].videoUrl);
+        const video = videoRefs.current[i];
+        if (
+          video &&
+          blobUrl.startsWith('blob:') &&
+          curRef.current !== i &&
+          !clipActiveRef.current[i] &&
+          video.src !== blobUrl
+        ) {
+          video.src = blobUrl;
+          video.preload = 'auto';
+          video.load();
+        }
+      }
+    })();
+  }, [ensureCopyGhost]);
 
-    const slideSpec = SLIDES[idx];
-    const isClipVisible = !!vidBox?.classList.contains('on');
-    const isVideoVisible = !!(video && video.classList.contains('on') && video.readyState >= 2);
+  const startClip = useCallback(
+    (idx: number) => {
+      if (reducedMotionRef.current) return;
+      const vidBox = vidBoxRefs.current[idx];
+      const video = videoRefs.current[idx];
+      if (!vidBox || !video) return;
 
-    let snapshotCanvas: HTMLCanvasElement | null = null;
-    if (isClipVisible && isVideoVisible && video) {
+      clipActiveRef.current[idx] = true;
+      clipEndedRef.current[idx] = false;
+
+      const cachedBlob = getCachedVideoBlobUrl(SLIDES[idx].videoUrl);
+      if (cachedBlob && video.src !== cachedBlob) {
+        video.src = cachedBlob;
+      }
+
+      vidBox.classList.add('on');
+      video.classList.remove('on');
       try {
-        const c = document.createElement('canvas');
-        c.width = 960;
-        c.height = 540;
-        const ctx = c.getContext('2d');
-        if (ctx) {
-          ctx.drawImage(video, 0, 0, 960, 540);
-          snapshotCanvas = c;
-        }
+        video.currentTime = 0;
       } catch {
-        snapshotCanvas = null;
+        // ignore if metadata not ready
       }
-    }
+      video.defaultPlaybackRate = 1.5;
+      video.playbackRate = 1.5;
 
-    const clones: HTMLElement[] = [];
-    for (let i = 0; i < 3; i++) {
-      const mvClone = document.createElement('div');
-      mvClone.className = 'mv ghost';
-      mvClone.style.opacity = '0.001';
-      mvClone.setAttribute('aria-hidden', 'true');
+      let frameShown = false;
+      const revealVideo = () => {
+        if (frameShown || !clipActiveRef.current[idx]) return;
+        frameShown = true;
+        video.classList.add('on');
+      };
 
-      const img = document.createElement('img');
-      img.className = 'plate';
-      img.src = plate.currentSrc || slideSpec.plateUrl;
-      img.alt = '';
-      img.decoding = 'async';
-      mvClone.appendChild(img);
+      const videoAny = video as HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+      };
 
-      const mirL = document.createElement('i');
-      mirL.className = 'mir l';
-      mirL.setAttribute('aria-hidden', 'true');
-      mvClone.appendChild(mirL);
-
-      const mirR = document.createElement('i');
-      mirR.className = 'mir r';
-      mirR.setAttribute('aria-hidden', 'true');
-      mvClone.appendChild(mirR);
-
-      if (isClipVisible) {
-        const vClone = document.createElement('div');
-        vClone.className = 'vid on';
-        vClone.style.setProperty('--vy', slideSpec.vy);
-        vClone.style.setProperty('--vs', slideSpec.vs);
-
-        if (snapshotCanvas) {
-          if (i === 0) {
-            vClone.appendChild(snapshotCanvas);
-          } else {
-            const c2 = document.createElement('canvas');
-            c2.width = 960;
-            c2.height = 540;
-            const ctx2 = c2.getContext('2d');
-            if (ctx2) ctx2.drawImage(snapshotCanvas, 0, 0);
-            vClone.appendChild(c2);
-          }
-        } else if (preImg) {
-          const pClone = document.createElement('img');
-          pClone.className = 'pre';
-          pClone.src = preImg.currentSrc || slideSpec.beforeUrl;
-          pClone.alt = '';
-          vClone.appendChild(pClone);
-        }
-        mvClone.appendChild(vClone);
+      if (typeof videoAny.requestVideoFrameCallback === 'function') {
+        videoAny.requestVideoFrameCallback(() => revealVideo());
       }
 
-      const seam = document.createElement('i');
-      seam.className = 'seam';
-      seam.setAttribute('aria-hidden', 'true');
-      mvClone.appendChild(seam);
-
-      art.appendChild(mvClone);
-      clones.push(mvClone);
-    }
-
-    return clones;
-  }, []);
-
-  const createCopyGhosts = useCallback((idx: number): HTMLElement[] => {
-    const slide = slideRefs.current[idx];
-    const copy = copyRefs.current[idx];
-    if (!slide || !copy) return [];
-
-    const clones: HTMLElement[] = [];
-    for (let i = 0; i < 9; i++) {
-      const clone = copy.cloneNode(true) as HTMLElement;
-      clone.classList.add('ghost');
-      clone.setAttribute('aria-hidden', 'true');
-      (clone as HTMLElement & { inert: boolean }).inert = true;
-      clone.style.opacity = '0.001';
-      clone.querySelectorAll('[alt]').forEach((el) => el.setAttribute('alt', ''));
-      clone.querySelectorAll('a, button').forEach((el) => el.setAttribute('tabindex', '-1'));
-      slide.appendChild(clone);
-      clones.push(clone);
-    }
-    return clones;
-  }, []);
-
-  const endSwitch = useCallback(
-    (hideOld = true) => {
-      const st = switchRef.current;
-      if (!st) return;
-      cancelAnimationFrame(st.rafId);
-
-      const { oldIdx, newIdx } = st;
-      removeGhosts(st.oldArtGhosts);
-      removeGhosts(st.oldCopyGhosts);
-      removeGhosts(st.newArtGhosts);
-      removeGhosts(st.newCopyGhosts);
-
-      for (const idx of [oldIdx, newIdx]) {
-        const mv = mvRefs.current[idx];
-        const copy = copyRefs.current[idx];
-        if (mv) {
-          mv.style.transform = '';
-          mv.style.opacity = '';
+      const onPlaying = () => {
+        if (typeof videoAny.requestVideoFrameCallback !== 'function') {
+          revealVideo();
+        } else {
+          window.setTimeout(revealVideo, 48);
         }
-        if (copy) {
-          copy.style.transform = '';
-          copy.style.opacity = '';
+        warmAllAssetsInCache();
+      };
+
+      video.addEventListener('playing', onPlaying, { once: true });
+      video.onended = () => {
+        if (clipActiveRef.current[idx]) {
+          clipEndedRef.current[idx] = true;
         }
+      };
+
+      video.play().catch(() => {
+        // Fallback if autoplay blocked
+      });
+    },
+    [warmAllAssetsInCache]
+  );
+
+  const readTranslateX = (el: HTMLElement | null): number => {
+    if (!el) return 0;
+    const t = getComputedStyle(el).transform;
+    if (!t || t === 'none') return 0;
+    try {
+      return new DOMMatrix(t).m41;
+    } catch {
+      return 0;
+    }
+  };
+
+  const finishTransition = useCallback(
+    (commitToEnd: boolean) => {
+      const tr = transitionRef.current;
+      if (!tr) return;
+      transitionRef.current = null;
+      window.clearTimeout(tr.navTimer);
+      window.clearTimeout(tr.endTimer);
+
+      const { oldIdx, newIdx, anims, copyGhost } = tr;
+      for (const a of anims) {
+        a.cancel();
+      }
+      if (copyGhost) {
+        copyGhost.style.opacity = '0';
+        copyGhost.style.transform = '';
       }
 
       const oldSlide = slideRefs.current[oldIdx];
       const newSlide = slideRefs.current[newIdx];
-      if (oldSlide) {
-        oldSlide.classList.remove('is-on');
-        oldSlide.style.opacity = '';
-        oldSlide.style.zIndex = '';
-        oldSlide.style.pointerEvents = '';
-        if (hideOld) {
-          oldSlide.style.visibility = 'hidden';
-        }
-      }
-      if (newSlide) {
-        newSlide.classList.add('is-on');
-        newSlide.style.visibility = 'visible';
-        newSlide.style.opacity = '';
-        newSlide.style.zIndex = '';
-        newSlide.style.pointerEvents = '';
-      }
+      const oldMv = mvRefs.current[oldIdx];
+      const oldCopy = copyRefs.current[oldIdx];
+      const newMv = mvRefs.current[newIdx];
+      const newCopy = copyRefs.current[newIdx];
 
-      stopClip(oldIdx);
-      if (heroRef.current) {
-        heroRef.current.style.setProperty('--navInk', SLIDES[newIdx].colors.navInk);
+      if (oldMv) oldMv.style.transform = '';
+      if (oldCopy) oldCopy.style.transform = '';
+      if (newMv) newMv.style.transform = '';
+      if (newCopy) newCopy.style.transform = '';
+
+      if (commitToEnd) {
+        if (oldSlide) {
+          oldSlide.classList.remove('is-on');
+          oldSlide.style.opacity = '0';
+          oldSlide.style.zIndex = '0';
+          oldSlide.style.pointerEvents = 'none';
+          oldSlide.style.willChange = '';
+          setSlideActiveAttrs(oldIdx, false);
+        }
+        if (newSlide) {
+          newSlide.classList.add('is-on');
+          newSlide.style.opacity = '1';
+          newSlide.style.zIndex = '2';
+          newSlide.style.pointerEvents = 'auto';
+          newSlide.style.willChange = '';
+          setSlideActiveAttrs(newIdx, true);
+        }
+        stopClip(oldIdx);
+        heroRef.current?.style.setProperty('--navInk', SLIDES[newIdx].colors.navInk);
+        syncDashDom(newIdx);
+        setActiveDash(newIdx);
+        // Start video AFTER transition settles so the slide motion is 100% lag-free
+        startClip(newIdx);
+      } else {
+        stopClip(oldIdx);
       }
-      setActiveDash(newIdx);
-      switchRef.current = null;
     },
-    [removeGhosts, stopClip]
+    [setSlideActiveAttrs, startClip, stopClip, syncDashDom]
   );
 
   const resetAutoplay = useCallback(() => {
@@ -460,44 +449,44 @@ export default function App() {
       const dir: 1 | -1 = explicitDir ?? (nextIdx < prevIdx ? -1 : 1);
 
       if (reducedMotionRef.current) {
-        if (switchRef.current) endSwitch(true);
+        if (transitionRef.current) finishTransition(true);
         for (let i = 0; i < n; i++) {
           const s = slideRefs.current[i];
           if (!s) continue;
-          if (i === nextIdx) {
-            s.classList.add('is-on');
-            s.style.visibility = 'visible';
-            s.style.opacity = '1';
-            s.style.zIndex = '2';
-          } else {
-            s.classList.remove('is-on');
-            s.style.visibility = 'hidden';
-            s.style.opacity = '0';
-            s.style.zIndex = '1';
-          }
+          const active = i === nextIdx;
+          s.classList.toggle('is-on', active);
+          s.style.opacity = active ? '1' : '0';
+          s.style.zIndex = active ? '2' : '0';
+          s.style.pointerEvents = active ? 'auto' : 'none';
+          setSlideActiveAttrs(i, active);
           stopClip(i);
         }
         curRef.current = nextIdx;
         heroRef.current?.style.setProperty('--navInk', SLIDES[nextIdx].colors.navInk);
+        syncDashDom(nextIdx);
         setActiveDash(nextIdx);
         return;
       }
 
-      let carry = 0;
-      if (switchRef.current) {
-        carry = switchRef.current.lastSignedIx;
-        endSwitch(false);
+      // Capture interrupted incoming slide position seamlessly before cancelling WAAPI
+      let carryCopyPx = 0;
+      let carryMvPx = 0;
+      if (transitionRef.current) {
+        carryCopyPx = readTranslateX(copyRefs.current[prevIdx]);
+        carryMvPx = readTranslateX(mvRefs.current[prevIdx]);
+        finishTransition(false);
       }
 
-      // Hide every slide except the old and new ones
       for (let i = 0; i < n; i++) {
         const s = slideRefs.current[i];
         if (!s) continue;
         if (i !== prevIdx && i !== nextIdx) {
           s.classList.remove('is-on');
-          s.style.visibility = 'hidden';
           s.style.opacity = '0';
           s.style.zIndex = '0';
+          s.style.pointerEvents = 'none';
+          s.style.willChange = '';
+          setSlideActiveAttrs(i, false);
           stopClip(i);
         }
       }
@@ -506,134 +495,173 @@ export default function App() {
 
       const oldSlide = slideRefs.current[prevIdx];
       const newSlide = slideRefs.current[nextIdx];
+      const oldMv = mvRefs.current[prevIdx];
+      const oldCopy = copyRefs.current[prevIdx];
+      const newMv = mvRefs.current[nextIdx];
+      const newCopy = copyRefs.current[nextIdx];
+      const newCopyGhost = ensureCopyGhost(nextIdx);
+
+      // Pause outgoing clip immediately so zero video frames compete with the transition
+      const oldVideo = videoRefs.current[prevIdx];
+      if (oldVideo && !oldVideo.paused) oldVideo.pause();
+
+      showBeforeStill(nextIdx);
+
       if (oldSlide) {
         oldSlide.classList.remove('is-on');
-        oldSlide.style.visibility = 'visible';
         oldSlide.style.opacity = '1';
         oldSlide.style.zIndex = '1';
         oldSlide.style.pointerEvents = 'none';
+        setSlideActiveAttrs(prevIdx, false);
       }
       if (newSlide) {
         newSlide.classList.add('is-on');
-        newSlide.style.visibility = 'visible';
-        newSlide.style.opacity = '0.001';
+        newSlide.style.opacity = '0';
         newSlide.style.zIndex = '2';
         newSlide.style.pointerEvents = 'auto';
+        newSlide.style.willChange = 'opacity';
+        setSlideActiveAttrs(nextIdx, true);
       }
 
-      // Pre-create ghost copies at opacity 0.001 before anything moves
-      const oldArtGhosts = createPlateGhosts(prevIdx);
-      const oldCopyGhosts = createCopyGhosts(prevIdx);
-      const newArtGhosts = createPlateGhosts(nextIdx);
-      const newCopyGhosts = createCopyGhosts(nextIdx);
+      const u = uRef.current;
+      const outPx = dir * -OUT_DIST * u;
+      const inCopyPx = dir * IN_DIST * u;
+      const inMvPx = inCopyPx * IN_ART_RATIO;
 
-      // Start the incoming slide's entrance clip
-      startClip(nextIdx);
+      const anims: Animation[] = [];
 
-      const st: SwitchState = {
+      // 1. Outgoing smooth accelerating sweep (GPU compositor)
+      if (oldMv) {
+        anims.push(
+          oldMv.animate(
+            [
+              { transform: `translate3d(${carryMvPx}px, 0, 0)` },
+              { transform: `translate3d(${outPx * 0.85 + carryMvPx}px, 0, 0)` },
+            ],
+            {
+              duration: OUT_MS,
+              easing: 'cubic-bezier(0.45, 0.04, 0.82, 0.58)',
+              fill: 'forwards',
+            }
+          )
+        );
+      }
+      if (oldCopy) {
+        anims.push(
+          oldCopy.animate(
+            [
+              { transform: `translate3d(${carryCopyPx}px, 0, 0)`, opacity: 1 },
+              {
+                transform: `translate3d(${outPx * 1.12 + carryCopyPx}px, 0, 0)`,
+                opacity: 0.2,
+              },
+            ],
+            {
+              duration: OUT_MS,
+              easing: 'cubic-bezier(0.45, 0.04, 0.82, 0.58)',
+              fill: 'forwards',
+            }
+          )
+        );
+      }
+
+      // 2. Stage opacity cross-dissolve (GPU compositor)
+      if (newSlide) {
+        anims.push(
+          newSlide.animate(
+            [
+              { opacity: 0, offset: 0 },
+              { opacity: 0.02, offset: 0.08 },
+              { opacity: 0.9, offset: 0.65 },
+              { opacity: 1, offset: 1 },
+            ],
+            {
+              duration: DISSOLVE_MS,
+              easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+              fill: 'forwards',
+            }
+          )
+        );
+      }
+
+      // 3. Incoming silky exponential glide-in with subtle parallax (GPU compositor)
+      if (newMv) {
+        anims.push(
+          newMv.animate(
+            [
+              { transform: `translate3d(${inMvPx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            {
+              duration: TRANSITION_MS,
+              easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+              fill: 'forwards',
+            }
+          )
+        );
+      }
+      if (newCopy) {
+        anims.push(
+          newCopy.animate(
+            [
+              { transform: `translate3d(${inCopyPx}px, 0, 0)` },
+              { transform: 'translate3d(0px, 0, 0)' },
+            ],
+            {
+              duration: TRANSITION_MS,
+              easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+              fill: 'forwards',
+            }
+          )
+        );
+      }
+      if (newCopyGhost) {
+        anims.push(
+          newCopyGhost.animate(
+            [
+              { transform: `translate3d(${inCopyPx * 1.07}px, 0, 0)`, opacity: 0 },
+              { transform: `translate3d(${inCopyPx * 0.42}px, 0, 0)`, opacity: 0.24, offset: 0.22 },
+              { transform: 'translate3d(0px, 0, 0)', opacity: 0, offset: 0.72 },
+              { transform: 'translate3d(0px, 0, 0)', opacity: 0, offset: 1 },
+            ],
+            {
+              duration: TRANSITION_MS,
+              easing: 'cubic-bezier(0.16, 1, 0.3, 1)',
+              fill: 'forwards',
+            }
+          )
+        );
+      }
+
+      const navTimer = window.setTimeout(() => {
+        heroRef.current?.style.setProperty('--navInk', SLIDES[nextIdx].colors.navInk);
+        syncDashDom(nextIdx);
+      }, 340);
+
+      const endTimer = window.setTimeout(() => {
+        finishTransition(true);
+      }, TRANSITION_MS + 16);
+
+      transitionRef.current = {
         oldIdx: prevIdx,
         newIdx: nextIdx,
-        dir,
-        carry,
-        startTime: performance.now(),
-        rafId: 0,
-        navSwitched: false,
-        lastSignedIx: dir * CAP,
-        oldArtGhosts,
-        oldCopyGhosts,
-        newArtGhosts,
-        newCopyGhosts,
-      };
-      switchRef.current = st;
-
-      const applyGroup = (
-        main: HTMLElement | null,
-        clones: HTMLElement[],
-        centerDesignX: number,
-        L: number,
-        isPlate: boolean,
-        u: number
-      ) => {
-        if (!main) return;
-        const layers = [main, ...clones];
-        const count = layers.length;
-        if (L < 1.5) {
-          const px = centerDesignX * u;
-          const tr = `translate3d(${px}px, 0, 0)`;
-          main.style.transform = tr;
-          main.style.opacity = '1';
-          for (const c of clones) {
-            c.style.transform = tr;
-            c.style.opacity = '0.001';
-          }
-          return;
-        }
-        const textW = isPlate ? 1 : 1 - 0.75 * Math.min(1, L / 20);
-        for (let j = 0; j < count; j++) {
-          const offset = (j / (count - 1) - 0.5) * L;
-          const px = (centerDesignX + offset) * u;
-          const el = layers[j];
-          el.style.transform = `translate3d(${px}px, 0, 0)`;
-          el.style.opacity = isPlate ? String(1 / (j + 1)) : String(textW);
-        }
+        anims,
+        navTimer,
+        endTimer,
+        copyGhost: newCopyGhost,
       };
 
-      const tick = (now: number) => {
-        if (switchRef.current !== st) return;
-        const t = Math.max(0, (now - st.startTime) / 1000);
-        const u = uRef.current;
-        const f = smoothstep((t - F0) / (F1 - F0));
-
-        if (newSlide) {
-          newSlide.style.opacity = String(Math.max(f, 0.001));
-        }
-
-        if (!st.navSwitched && f >= 0.5) {
-          st.navSwitched = true;
-          heroRef.current?.style.setProperty('--navInk', SLIDES[nextIdx].colors.navInk);
-          setActiveDash(nextIdx);
-        }
-
-        if (f < 1) {
-          const base = dir * (-K * Math.pow(t, P));
-          const oldArtX = base + carry * IN_ART;
-          const oldCopyX = base * OLD_COPY + carry;
-          const vel = K * P * Math.pow(t, P - 1);
-          const lOldArt = Math.min(220, Math.max(0, vel - V0) * KS);
-          const lOldCopy = Math.min(220, Math.max(0, vel * OLD_COPY - V0) * KS);
-
-          applyGroup(mvRefs.current[prevIdx], st.oldArtGhosts, oldArtX, lOldArt, true, u);
-          applyGroup(copyRefs.current[prevIdx], st.oldCopyGhosts, oldCopyX, lOldCopy, false, u);
-        } else if (oldSlide && oldSlide.style.visibility !== 'hidden') {
-          oldSlide.style.visibility = 'hidden';
-        }
-
-        const rawIx = A * Math.exp(-(t - T0) / TAU);
-        const capped = rawIx >= CAP;
-        const ix = Math.min(CAP, rawIx);
-        const signedIx = dir * ix;
-        st.lastSignedIx = signedIx;
-
-        const inCopySpeed = capped ? 0 : ix / TAU;
-        const inArtSpeed = IN_ART * inCopySpeed;
-        const lNewCopy = Math.min(220, Math.max(0, inCopySpeed - V0) * KS);
-        const lNewArt = Math.min(220, Math.max(0, inArtSpeed - V0) * KS);
-
-        applyGroup(mvRefs.current[nextIdx], st.newArtGhosts, IN_ART * signedIx, lNewArt, true, u);
-        applyGroup(copyRefs.current[nextIdx], st.newCopyGhosts, signedIx, lNewCopy, false, u);
-
-        if (t >= END) {
-          endSwitch(true);
-          return;
-        }
-
-        st.rafId = requestAnimationFrame(tick);
-      };
-
-      st.rafId = requestAnimationFrame(tick);
       resetAutoplay();
     },
-    [createCopyGhosts, createPlateGhosts, endSwitch, resetAutoplay, startClip, stopClip]
+    [
+      ensureCopyGhost,
+      finishTransition,
+      resetAutoplay,
+      setSlideActiveAttrs,
+      showBeforeStill,
+      stopClip,
+      syncDashDom,
+    ]
   );
 
   const goRef = useRef(go);
@@ -641,7 +669,6 @@ export default function App() {
     goRef.current = go;
   }, [go]);
 
-  // One-at-a-time step queue for wheel, touch, and keys (no wrap)
   const requestStep = useCallback(
     (dir: 1 | -1) => {
       const now = performance.now();
@@ -684,7 +711,6 @@ export default function App() {
     [resetAutoplay]
   );
 
-  // Badge bump animation helper
   const bumpCartBadge = useCallback((isFirst: boolean) => {
     const badge = badgeRef.current;
     if (!badge || reducedMotionRef.current) return;
@@ -713,16 +739,13 @@ export default function App() {
     );
   }, []);
 
-  const addSlideToCart = useCallback(
-    (slideId: string) => {
-      setCartCounts((prev) => {
-        const prevTotal = Object.values(prev).reduce((s, v) => s + v, 0);
-        prevCartCountRef.current = prevTotal;
-        return { ...prev, [slideId]: (prev[slideId] ?? 0) + 1 };
-      });
-    },
-    []
-  );
+  const addItemToCart = useCallback((itemId: string) => {
+    setCartCounts((prev) => {
+      const prevTotal = Object.values(prev).reduce((s, v) => s + v, 0);
+      prevCartCountRef.current = prevTotal;
+      return { ...prev, [itemId]: (prev[itemId] ?? 0) + 1 };
+    });
+  }, []);
 
   useEffect(() => {
     if (totalCartCount > 0 && totalCartCount !== prevCartCountRef.current) {
@@ -739,14 +762,14 @@ export default function App() {
       const slide = SLIDES[idx];
 
       if (reducedMotionRef.current) {
-        addSlideToCart(slide.id);
+        addItemToCart(slide.id);
         return;
       }
 
       const plateImg = plateRefs.current[idx];
       const cartEl = cartRef.current;
       if (!plateImg || !cartEl) {
-        addSlideToCart(slide.id);
+        addItemToCart(slide.id);
         squishCart();
         return;
       }
@@ -754,7 +777,7 @@ export default function App() {
       const rect = plateImg.getBoundingClientRect();
       const cartRect = cartEl.getBoundingClientRect();
       if (rect.width <= 0 || cartRect.height <= 0) {
-        addSlideToCart(slide.id);
+        addItemToCart(slide.id);
         squishCart();
         return;
       }
@@ -769,6 +792,7 @@ export default function App() {
       const cx = sx + 0.8 * (ex - sx);
       const cy = Math.max(6, ey - 80);
       const endScale = (0.95 * cartRect.height) / canH;
+      const tiltDir = ex >= sx ? 1 : -1;
 
       const fly = document.createElement('div');
       fly.className = 'fly';
@@ -780,10 +804,11 @@ export default function App() {
       fly.setAttribute('aria-hidden', 'true');
       document.body.appendChild(fly);
 
-      const start = performance.now();
-      const dur = 1050;
+      let start = 0;
+      const dur = 1000;
 
       const stepFly = (now: number) => {
+        if (start === 0) start = now;
         const p = Math.min(1, (now - start) / dur);
         const t = p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
         const mt = 1 - t;
@@ -791,7 +816,7 @@ export default function App() {
         const y = mt * mt * sy + 2 * mt * t * cy + t * t * ey;
         const lift = p < 0.14 ? 1 + 0.06 * Math.sin((p / 0.14) * (Math.PI / 2)) : 1.06;
         const scale = lift * (1 + (endScale - 1) * Math.pow(t, 0.6));
-        const rot = 14 * Math.sin(Math.PI * t);
+        const rot = 14 * tiltDir * Math.sin(Math.PI * t);
         const opacity = p > 0.9 ? Math.max(0, (1 - p) / 0.1) : 1;
 
         fly.style.transform = `translate3d(${x - canW / 2}px, ${y - canH / 2}px, 0) rotate(${rot}deg) scale(${scale})`;
@@ -801,17 +826,16 @@ export default function App() {
           requestAnimationFrame(stepFly);
         } else {
           fly.remove();
-          addSlideToCart(slide.id);
+          addItemToCart(slide.id);
           squishCart();
         }
       };
 
       requestAnimationFrame(stepFly);
     },
-    [addSlideToCart, resetAutoplay, squishCart]
+    [addItemToCart, resetAutoplay, squishCart]
   );
 
-  // Lifecycle: reduced motion, fit(), image decode -> clip 0, visibilitychange, wheel/touch/keys
   useEffect(() => {
     const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
     reducedMotionRef.current = mq.matches;
@@ -829,29 +853,39 @@ export default function App() {
     };
     mq.addEventListener('change', onMqChange);
 
+    for (let i = 0; i < SLIDES.length; i++) {
+      setSlideActiveAttrs(i, i === 0);
+    }
+
     fit();
-    window.addEventListener('resize', fit);
+
+    let resizeRaf = 0;
+    const onResize = () => {
+      if (resizeRaf) return;
+      resizeRaf = requestAnimationFrame(() => {
+        resizeRaf = 0;
+        fit();
+      });
+    };
+    window.addEventListener('resize', onResize, { passive: true });
     document.fonts?.ready.then(() => fit());
 
     let unmounted = false;
-    const decodePlates = async () => {
-      await Promise.allSettled(
-        plateRefs.current.map((img) => {
-          if (!img) return Promise.resolve();
-          if (typeof img.decode === 'function') {
-            return img.decode().catch(() => {});
-          }
-          return Promise.resolve();
-        })
-      );
+    const bootCacheAndClip = async () => {
+      await tryGetDiskCachedVideoBlobUrl(SLIDES[0].videoUrl).catch(() => {});
+      const firstPlate = plateRefs.current[0];
+      if (firstPlate && typeof firstPlate.decode === 'function') {
+        await firstPlate.decode().catch(() => {});
+      }
       if (unmounted) return;
       fit();
       if (!reducedMotionRef.current && !document.hidden) {
         startClip(0);
         resetAutoplay();
       }
+      warmAllAssetsInCache();
     };
-    void decodePlates();
+    void bootCacheAndClip();
 
     const onVisibility = () => {
       const idx = curRef.current;
@@ -985,7 +1019,8 @@ export default function App() {
     return () => {
       unmounted = true;
       mq.removeEventListener('change', onMqChange);
-      window.removeEventListener('resize', fit);
+      window.removeEventListener('resize', onResize);
+      if (resizeRaf) cancelAnimationFrame(resizeRaf);
       document.removeEventListener('visibilitychange', onVisibility);
       hero?.removeEventListener('wheel', onWheel);
       hero?.removeEventListener('touchstart', onTouchStart);
@@ -994,11 +1029,22 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       if (autoplayTimerRef.current !== null) window.clearTimeout(autoplayTimerRef.current);
       if (queueTimerRef.current !== null) window.clearTimeout(queueTimerRef.current);
-      if (switchRef.current) cancelAnimationFrame(switchRef.current.rafId);
+      if (transitionRef.current) {
+        window.clearTimeout(transitionRef.current.navTimer);
+        window.clearTimeout(transitionRef.current.endTimer);
+        for (const a of transitionRef.current.anims) a.cancel();
+      }
     };
-  }, [endSwitch, fit, requestStep, resetAutoplay, startClip, stopClip]);
+  }, [
+    fit,
+    requestStep,
+    resetAutoplay,
+    setSlideActiveAttrs,
+    startClip,
+    stopClip,
+    warmAllAssetsInCache,
+  ]);
 
-  // Pause autoplay while drawer is open, resume when closed
   useEffect(() => {
     if (overlay !== null) {
       if (autoplayTimerRef.current !== null) {
@@ -1011,27 +1057,34 @@ export default function App() {
   }, [overlay, resetAutoplay]);
 
   const currentSlide: SlideSpec = SLIDES[activeDash];
-  const cartSubtotal = useMemo(
+  const activeCategory =
+    CAFE_CATEGORIES.find((c) => c.id === activeCategoryId) ?? CAFE_CATEGORIES[0];
+
+  const cartItemsList = useMemo(
     () =>
-      SLIDES.reduce((sum, s) => sum + (cartCounts[s.id] ?? 0) * s.price, 0),
-    [cartCounts]
+      catalogItems
+        .map((item) => ({ ...item, qty: cartCounts[item.id] ?? 0 }))
+        .filter((item) => item.qty > 0),
+    [catalogItems, cartCounts]
   );
 
-  const filteredSlides = useMemo(() => {
+  const cartSubtotal = useMemo(
+    () => cartItemsList.reduce((sum, item) => sum + item.qty * item.priceToman, 0),
+    [cartItemsList]
+  );
+
+  const filteredSearchItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return SLIDES;
-    return SLIDES.filter(
-      (s) =>
-        s.name.toLowerCase().includes(q) ||
-        s.pill.toLowerCase().includes(q) ||
-        s.bodyLine1.toLowerCase().includes(q) ||
-        s.notes.some((n) => n.toLowerCase().includes(q))
+    if (!q) return catalogItems.slice(0, 6);
+    return catalogItems.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)
     );
-  }, [searchQuery]);
+  }, [catalogItems, searchQuery]);
 
   return (
     <>
-      <main className="hero" ref={heroRef} aria-label="Nocturne Cold Brew Showcase">
+      <main className="hero" ref={heroRef} aria-label="ویترین قهوه سرددم نوکتورن">
         {/* Slides */}
         {SLIDES.map((slide, idx) => {
           const HeadingTag = idx === 0 ? 'h1' : 'h2';
@@ -1044,14 +1097,9 @@ export default function App() {
               className={`slide${idx === 0 ? ' is-on' : ''}`}
               style={slideStyles[idx]}
               aria-roledescription="slide"
-              aria-label={`${idx + 1} of ${SLIDES.length}: ${slide.name}`}
+              aria-label={`اسلاید ${idx + 1} از ${SLIDES.length}: ${slide.name}`}
             >
-              <div
-                className="art"
-                ref={(el) => {
-                  artRefs.current[idx] = el;
-                }}
-              >
+              <div className="art">
                 <div
                   className="mv"
                   ref={(el) => {
@@ -1066,10 +1114,22 @@ export default function App() {
                     src={slide.plateUrl}
                     alt={slide.alt}
                     decoding="async"
-                    fetchPriority={idx === 0 ? 'high' : 'auto'}
+                    fetchPriority={idx === 0 ? 'high' : 'low'}
                   />
-                  <i className="mir l" aria-hidden="true" />
-                  <i className="mir r" aria-hidden="true" />
+                  <img
+                    className="mir l"
+                    src={slide.plateUrl}
+                    alt=""
+                    aria-hidden="true"
+                    decoding="async"
+                  />
+                  <img
+                    className="mir r"
+                    src={slide.plateUrl}
+                    alt=""
+                    aria-hidden="true"
+                    decoding="async"
+                  />
                   <div
                     className="vid"
                     ref={(el) => {
@@ -1099,7 +1159,13 @@ export default function App() {
                       preload={slide.preload}
                     />
                   </div>
-                  <i className="seam" aria-hidden="true" />
+                  <img
+                    className="seam"
+                    src={slide.plateUrl}
+                    alt=""
+                    aria-hidden="true"
+                    decoding="async"
+                  />
                 </div>
               </div>
 
@@ -1123,7 +1189,7 @@ export default function App() {
                     className="btn fill"
                     onClick={(e) => handleShopNow(e, idx)}
                   >
-                    Shop Now
+                    سفارش سریع
                   </a>
                   <a
                     href={`#learn-${slide.id}`}
@@ -1133,7 +1199,7 @@ export default function App() {
                       setOverlay('learn');
                     }}
                   >
-                    Learn More
+                    جزئیات بیشتر
                   </a>
                 </div>
               </div>
@@ -1141,7 +1207,7 @@ export default function App() {
           );
         })}
 
-        {/* Fixed Navigation */}
+        {/* Fixed RTL Navigation with Cafe Categories */}
         <header className="nav">
           <a
             href="#home"
@@ -1152,64 +1218,29 @@ export default function App() {
               go(0);
             }}
           >
-            Nocturne
+            نوکتورن
           </a>
 
-          <nav className="links" aria-label="Primary">
-            <a
-              href="#home"
-              onClick={(e) => {
-                e.preventDefault();
-                setOverlay(null);
-                go(0);
-              }}
-            >
-              Home
-            </a>
-            <a
-              href="#shop"
-              onClick={(e) => {
-                e.preventDefault();
-                setCheckoutDone(false);
-                setOverlay('cart');
-              }}
-            >
-              Shop
-            </a>
-            <a
-              href="#our-story"
-              onClick={(e) => {
-                e.preventDefault();
-                setOverlay('story');
-              }}
-            >
-              Our Story
-            </a>
-            <a
-              href="#contact"
-              onClick={(e) => {
-                e.preventDefault();
-                setContactSent(false);
-                setOverlay('contact');
-              }}
-            >
-              Contact Us
-            </a>
-            <a
-              href="#journal"
-              onClick={(e) => {
-                e.preventDefault();
-                setOverlay('journal');
-              }}
-            >
-              Journal
-            </a>
+          <nav className="links" aria-label="دسته‌بندی منوی کافه">
+            {CAFE_CATEGORIES.map((category) => (
+              <a
+                key={category.id}
+                href={`#category-${category.id}`}
+                onClick={(e) => {
+                  e.preventDefault();
+                  setActiveCategoryId(category.id);
+                  setOverlay('menu');
+                }}
+              >
+                {category.label}
+              </a>
+            ))}
           </nav>
 
           <button
             type="button"
             className="search-btn"
-            aria-label="Search brews"
+            aria-label="جستجو در منو و نوشیدنی‌ها"
             onClick={() => {
               setSearchQuery('');
               setOverlay('search');
@@ -1240,9 +1271,7 @@ export default function App() {
             href="#cart"
             className="cart"
             aria-label={
-              totalCartCount > 0
-                ? `Cart, ${totalCartCount} ${totalCartCount === 1 ? 'item' : 'items'}`
-                : 'Cart'
+              totalCartCount > 0 ? `سبد خرید، ${totalCartCount} محصول` : 'سبد خرید'
             }
             onClick={(e) => {
               e.preventDefault();
@@ -1250,10 +1279,10 @@ export default function App() {
               setOverlay('cart');
             }}
           >
-            Cart
+            سبد خرید
             {totalCartCount > 0 && (
               <span ref={badgeRef} className="badge">
-                {totalCartCount}
+                {totalCartCount.toLocaleString('fa-IR')}
               </span>
             )}
           </a>
@@ -1264,7 +1293,7 @@ export default function App() {
           id="prev"
           type="button"
           className="arrow"
-          aria-label="Previous slide"
+          aria-label="اسلاید قبلی"
           onClick={() => go(curRef.current - 1, -1)}
         >
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -1282,7 +1311,7 @@ export default function App() {
           id="next"
           type="button"
           className="arrow"
-          aria-label="Next slide"
+          aria-label="اسلاید بعدی"
           onClick={() => go(curRef.current + 1, 1)}
         >
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -1297,10 +1326,13 @@ export default function App() {
         </button>
 
         {/* Slide Dashes */}
-        <div id="dashes" role="tablist" aria-label="Choose a brew">
+        <div id="dashes" role="tablist" aria-label="انتخاب طعم قهوه">
           {SLIDES.map((slide, idx) => (
             <button
               key={slide.id}
+              ref={(el) => {
+                dashRefs.current[idx] = el;
+              }}
               type="button"
               role="tab"
               className="dash"
@@ -1312,7 +1344,7 @@ export default function App() {
         </div>
       </main>
 
-      {/* Clean, focused drawers / modals for secondary actions */}
+      {/* Clean RTL Drawers */}
       {overlay !== null && (
         <div
           className="fixed inset-0 z-30 flex items-center justify-end bg-black/60 backdrop-blur-sm"
@@ -1322,29 +1354,135 @@ export default function App() {
             if (e.target === e.currentTarget) setOverlay(null);
           }}
         >
-          <div className="relative h-full w-full max-w-md overflow-y-auto bg-[#0b0e16] text-[#eef2f6] border-l border-white/10 p-7 flex flex-col justify-between shadow-2xl">
+          <div className="relative h-full w-full max-w-md overflow-y-auto bg-[#0b0e16] text-[#eef2f6] border-r border-white/10 p-7 flex flex-col justify-between shadow-2xl">
             <div>
               <div className="flex items-center justify-between pb-5 border-b border-white/10">
                 <span
-                  className="text-xl tracking-tight text-white"
-                  style={{ fontFamily: "'Newsreader', Georgia, serif", fontWeight: 600 }}
+                  className="text-2xl text-white"
+                  style={{ fontFamily: '"RokhFaNum", "Morabba", serif', fontWeight: 700 }}
                 >
-                  {overlay === 'cart' && 'Your Cart'}
-                  {overlay === 'search' && 'Find a Brew'}
-                  {overlay === 'learn' && currentSlide.name}
-                  {overlay === 'story' && 'Our Story'}
-                  {overlay === 'contact' && 'Contact Nocturne'}
-                  {overlay === 'journal' && 'Cold Extraction Journal'}
+                  {overlay === 'cart' && 'سبد خرید شما'}
+                  {overlay === 'search' && 'جستجو در منوی کافه'}
+                  {overlay === 'learn' && `کُلد برو ${currentSlide.name}`}
+                  {overlay === 'menu' && `منوی کافه · ${activeCategory.label}`}
                 </span>
                 <button
                   type="button"
                   onClick={() => setOverlay(null)}
-                  aria-label="Close panel"
+                  aria-label="بستن پنجره"
                   className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-white/15 text-white/80 hover:text-white hover:border-white/35 transition-colors cursor-pointer"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
+
+              {overlay === 'menu' && (
+                <div className="mt-5 space-y-5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {CAFE_CATEGORIES.map((cat) => (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setActiveCategoryId(cat.id)}
+                        className={`rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                          cat.id === activeCategory.id
+                            ? 'bg-[#cd9f6e] text-[#15100a]'
+                            : 'bg-white/5 text-white/75 hover:bg-white/10 hover:text-white'
+                        }`}
+                      >
+                        {cat.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <p className="text-xs leading-relaxed text-white/60">
+                    {activeCategory.subtitle}
+                  </p>
+
+                  <div className="space-y-3">
+                    {activeCategory.items.map((item) => {
+                      const qty = cartCounts[item.id] ?? 0;
+                      return (
+                        <div
+                          key={item.id}
+                          className="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-3"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="text-sm font-bold text-white">
+                                  {item.name}
+                                </span>
+                                {item.tag && (
+                                  <span className="text-[11px] text-[#cf9e61]">
+                                    · {item.tag}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-1 text-xs leading-relaxed text-white/60">
+                                {item.description}
+                              </p>
+                            </div>
+                            <span className="text-xs font-semibold text-[#d0a473] whitespace-nowrap">
+                              {formatToman(item.priceToman)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center justify-between pt-1">
+                            {typeof item.slideIdx === 'number' ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const target = item.slideIdx!;
+                                  setOverlay(null);
+                                  go(target);
+                                }}
+                                className="inline-flex items-center gap-1 text-xs text-white/70 hover:text-[#cf9e61] transition-colors cursor-pointer"
+                              >
+                                <span>مشاهده در ویترین</span>
+                                <ArrowLeft className="h-3.5 w-3.5" />
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+
+                            <div className="flex items-center gap-2">
+                              {qty > 0 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    aria-label={`کم کردن ${item.name}`}
+                                    onClick={() =>
+                                      setCartCounts((prev) => ({
+                                        ...prev,
+                                        [item.id]: Math.max(0, (prev[item.id] ?? 0) - 1),
+                                      }))
+                                    }
+                                    className="flex h-7 w-7 items-center justify-center rounded-full border border-white/15 text-white/80 hover:border-white/40 cursor-pointer"
+                                  >
+                                    <Minus className="h-3 w-3" />
+                                  </button>
+                                  <span className="w-5 text-center text-xs font-medium tabular-nums">
+                                    {qty.toLocaleString('fa-IR')}
+                                  </span>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => addItemToCart(item.id)}
+                                className="inline-flex h-7 items-center gap-1 rounded-full bg-[#cd9f6e] px-3 text-xs font-medium text-[#15100a] hover:brightness-110 cursor-pointer"
+                              >
+                                <Plus className="h-3 w-3" />
+                                <span>افزودن</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {overlay === 'cart' && (
                 <div className="mt-6 space-y-6">
@@ -1353,9 +1491,9 @@ export default function App() {
                       <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-[#cf9e61] text-[#15100a]">
                         <Check className="h-5 w-5" />
                       </div>
-                      <h3 className="text-lg font-semibold text-white">Order Reserved</h3>
+                      <h3 className="text-lg font-bold text-white">سفارش شما ثبت شد</h3>
                       <p className="text-sm text-white/75 leading-relaxed">
-                        Your chilled Nocturne cans are queued for cold-pack dispatch.
+                        سفارش کافه و قوطی‌های خنک نوکتورن با بسته‌بندی سرد آماده ارسال می‌شوند.
                       </p>
                       <button
                         type="button"
@@ -1365,75 +1503,79 @@ export default function App() {
                         }}
                         className="mt-2 inline-flex h-10 items-center justify-center rounded-full bg-[#d0a473] px-6 text-sm font-medium text-[#15100a] cursor-pointer"
                       >
-                        Back to Slider
+                        بازگشت به ویترین
                       </button>
                     </div>
                   ) : (
                     <>
-                      <div className="space-y-3">
-                        {SLIDES.map((s, idx) => {
-                          const qty = cartCounts[s.id] ?? 0;
-                          return (
+                      {cartItemsList.length === 0 ? (
+                        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-6 text-center space-y-3">
+                          <p className="text-sm text-white/70">سبد خرید شما هنوز خالی است.</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setActiveCategoryId(CAFE_CATEGORIES[0].id);
+                              setOverlay('menu');
+                            }}
+                            className="inline-flex h-9 items-center justify-center rounded-full border border-[#cf9e61] px-5 text-xs font-medium text-[#cf9e61] hover:bg-[#cf9e61]/10 cursor-pointer"
+                          >
+                            مشاهده منوی کافه
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="space-y-3">
+                          {cartItemsList.map((item) => (
                             <div
-                              key={s.id}
+                              key={item.id}
                               className="flex items-center justify-between gap-4 rounded-xl border border-white/10 bg-white/[0.03] p-4"
                             >
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOverlay(null);
-                                  go(idx);
-                                }}
-                                className="text-left cursor-pointer group"
-                              >
-                                <div className="text-xs uppercase tracking-widest text-[#cf9e61]">
-                                  {s.pill}
+                              <div className="min-w-0">
+                                <div className="text-sm font-bold text-white truncate">
+                                  {item.name}
                                 </div>
-                                <div className="text-base font-semibold text-white group-hover:underline">
-                                  {s.name}
+                                <div className="text-xs text-white/55 mt-0.5 truncate">
+                                  {formatToman(item.priceToman)}
                                 </div>
-                                <div className="text-xs text-white/60 tabular-nums">
-                                  {s.packLabel} · ${s.price.toFixed(2)}
-                                </div>
-                              </button>
+                              </div>
 
                               <div className="flex items-center gap-2 shrink-0">
                                 <button
                                   type="button"
-                                  aria-label={`Remove one ${s.name}`}
-                                  disabled={qty === 0}
+                                  aria-label={`کم کردن ${item.name}`}
                                   onClick={() =>
                                     setCartCounts((prev) => ({
                                       ...prev,
-                                      [s.id]: Math.max(0, (prev[s.id] ?? 0) - 1),
+                                      [item.id]: Math.max(0, (prev[item.id] ?? 0) - 1),
                                     }))
                                   }
-                                  className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 text-white/80 hover:border-white/40 disabled:opacity-30 cursor-pointer disabled:cursor-default"
+                                  className="flex h-8 w-8 items-center justify-center rounded-full border border-white/15 text-white/80 hover:border-white/40 cursor-pointer"
                                 >
                                   <Minus className="h-3.5 w-3.5" />
                                 </button>
                                 <span className="w-6 text-center text-sm font-medium tabular-nums">
-                                  {qty}
+                                  {item.qty.toLocaleString('fa-IR')}
                                 </span>
                                 <button
                                   type="button"
-                                  aria-label={`Add one ${s.name}`}
-                                  onClick={() => addSlideToCart(s.id)}
+                                  aria-label={`افزودن ${item.name}`}
+                                  onClick={() => addItemToCart(item.id)}
                                   className="flex h-8 w-8 items-center justify-center rounded-full bg-[#cd9f6e] text-[#15100a] hover:brightness-110 cursor-pointer"
                                 >
                                   <Plus className="h-3.5 w-3.5" />
                                 </button>
                               </div>
                             </div>
-                          );
-                        })}
-                      </div>
+                          ))}
+                        </div>
+                      )}
 
                       <div className="border-t border-white/10 pt-4 space-y-4">
                         <div className="flex items-center justify-between text-sm">
-                          <span className="text-white/65">Subtotal ({totalCartCount} cans)</span>
-                          <span className="text-lg font-semibold text-white tabular-nums">
-                            ${cartSubtotal.toFixed(2)}
+                          <span className="text-white/65">
+                            جمع کل ({totalCartCount.toLocaleString('fa-IR')} محصول)
+                          </span>
+                          <span className="text-base font-bold text-white tabular-nums">
+                            {formatToman(cartSubtotal)}
                           </span>
                         </div>
                         <button
@@ -1444,9 +1586,9 @@ export default function App() {
                             prevCartCountRef.current = 0;
                             setCheckoutDone(true);
                           }}
-                          className="w-full h-11 rounded-full bg-[#d0a473] text-[#15100a] text-sm font-semibold hover:brightness-105 disabled:opacity-40 transition cursor-pointer disabled:cursor-not-allowed"
+                          className="w-full h-11 rounded-full bg-[#d0a473] text-[#15100a] text-sm font-bold hover:brightness-105 disabled:opacity-40 transition cursor-pointer disabled:cursor-not-allowed"
                         >
-                          {totalCartCount > 0 ? 'Reserve Cold Pack' : 'Add a can to continue'}
+                          {totalCartCount > 0 ? 'تکمیل سفارش' : 'ابتدا نوشیدنی انتخاب کنید'}
                         </button>
                       </div>
                     </>
@@ -1461,39 +1603,52 @@ export default function App() {
                     autoFocus
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search vanilla, caramel, dark roast..."
+                    placeholder="جستجوی نام نوشیدنی، وانیل، کارامل، اسپرسو..."
                     className="w-full rounded-xl border border-white/15 bg-white/5 px-4 py-3 text-sm text-white placeholder:text-white/40 focus:border-[#cf9e61] focus:outline-none"
                   />
                   <div className="space-y-3">
-                    {filteredSlides.map((s) => {
-                      const idx = SLIDES.findIndex((item) => item.id === s.id);
-                      return (
+                    {filteredSearchItems.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] p-4"
+                      >
                         <button
-                          key={s.id}
                           type="button"
                           onClick={() => {
-                            setOverlay(null);
-                            go(idx);
+                            if (typeof item.slideIdx === 'number') {
+                              setOverlay(null);
+                              go(item.slideIdx);
+                            } else {
+                              addItemToCart(item.id);
+                              setOverlay('cart');
+                            }
                           }}
-                          className="w-full flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] p-4 text-left hover:border-[#cf9e61]/50 transition-colors cursor-pointer"
+                          className="text-right min-w-0 flex-1 cursor-pointer group"
                         >
-                          <div>
-                            <div className="text-xs uppercase tracking-widest text-[#cf9e61]">
-                              {s.pill}
-                            </div>
-                            <div className="text-base font-semibold text-white mt-0.5">
-                              {s.name}
-                            </div>
-                            <div className="text-xs text-white/60 mt-1">
-                              {s.notes.join(' · ')}
-                            </div>
+                          <div className="text-sm font-bold text-white group-hover:text-[#cf9e61] transition-colors truncate">
+                            {item.name}
                           </div>
-                          <ArrowRight className="h-4 w-4 text-white/50 shrink-0" />
+                          <div className="text-xs text-white/55 mt-1 truncate">
+                            {item.subtitle}
+                          </div>
                         </button>
-                      );
-                    })}
-                    {filteredSlides.length === 0 && (
-                      <p className="text-sm text-white/55">No matching brews found.</p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-xs font-medium text-[#d0a473]">
+                            {formatToman(item.priceToman)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`افزودن ${item.name}`}
+                            onClick={() => addItemToCart(item.id)}
+                            className="flex h-8 w-8 items-center justify-center rounded-full bg-[#cd9f6e] text-[#15100a] hover:brightness-110 cursor-pointer"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {filteredSearchItems.length === 0 && (
+                      <p className="text-sm text-white/55">موردی مطابق جستجوی شما پیدا نشد.</p>
                     )}
                   </div>
                 </div>
@@ -1502,7 +1657,7 @@ export default function App() {
               {overlay === 'learn' && (
                 <div className="mt-6 space-y-6">
                   <div>
-                    <div className="text-xs uppercase tracking-widest text-[#cf9e61]">
+                    <div className="text-xs font-medium text-[#cf9e61]">
                       {currentSlide.pill}
                     </div>
                     <p className="mt-2 text-sm leading-relaxed text-white/80">
@@ -1511,9 +1666,7 @@ export default function App() {
                   </div>
 
                   <div>
-                    <div className="text-xs uppercase tracking-wider text-white/50 mb-2">
-                      Tasting Notes
-                    </div>
+                    <div className="text-xs text-white/50 mb-1.5">نت‌های طعمی</div>
                     <p className="text-sm text-white/90">{currentSlide.notes.join(' · ')}</p>
                   </div>
 
@@ -1532,117 +1685,19 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => {
-                      addSlideToCart(currentSlide.id);
+                      addItemToCart(currentSlide.id);
                       setOverlay('cart');
                     }}
-                    className="w-full h-11 rounded-full bg-[#d0a473] text-[#15100a] text-sm font-semibold hover:brightness-105 transition cursor-pointer"
+                    className="w-full h-11 rounded-full bg-[#d0a473] text-[#15100a] text-sm font-bold hover:brightness-105 transition cursor-pointer"
                   >
-                    Add {currentSlide.name} to Cart — ${currentSlide.price.toFixed(2)}
+                    افزودن {currentSlide.name} به سبد خرید — {formatToman(currentSlide.priceToman)}
                   </button>
-                </div>
-              )}
-
-              {overlay === 'story' && (
-                <div className="mt-6 space-y-4 text-sm leading-relaxed text-white/80">
-                  <p>
-                    Nocturne began with one late-night obsession: cold brew coffee that keeps its
-                    velvety chocolate depth without the harsh, sour bite of heat-extracted espresso.
-                  </p>
-                  <p>
-                    Every batch is coarse-ground at dusk and steeped in 4°C mineral-balanced water
-                    for eighteen hours, then double-filtered through fine linen and sealed under
-                    nitrogen in tall 330ml cans.
-                  </p>
-                  <div className="pt-2 space-y-2 border-t border-white/10 text-xs text-white/60">
-                    <div>Roastery · Portland &amp; Copenhagen</div>
-                    <div>Extraction · 18–20 Hour Cold Steep</div>
-                  </div>
-                </div>
-              )}
-
-              {overlay === 'journal' && (
-                <div className="mt-6 space-y-4">
-                  {[
-                    {
-                      date: 'Issue 04 · Extraction',
-                      title: 'Why 4°C changes cacao clarity in washed Colombian lots',
-                      excerpt:
-                        'Lower thermal energy slows bitter chlorogenic extraction while preserving caramelized sugars.',
-                    },
-                    {
-                      date: 'Issue 03 · Texture',
-                      title: 'Marbling sweet cream through high-density cold concentrate',
-                      excerpt:
-                        'How Madagascar vanilla bean infusion suspends cleanly over clear ice without separating.',
-                    },
-                    {
-                      date: 'Issue 02 · Late Hours',
-                      title: 'Salted caramelization and dark roast balance',
-                      excerpt:
-                        'Pairing burnt cane amber with smoky Sidamo beans for a mellow midnight pour.',
-                    },
-                  ].map((entry) => (
-                    <article
-                      key={entry.title}
-                      className="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-1.5"
-                    >
-                      <div className="text-xs text-[#cf9e61]">{entry.date}</div>
-                      <h3 className="text-sm font-semibold text-white">{entry.title}</h3>
-                      <p className="text-xs leading-relaxed text-white/65">{entry.excerpt}</p>
-                    </article>
-                  ))}
-                </div>
-              )}
-
-              {overlay === 'contact' && (
-                <div className="mt-6 space-y-5">
-                  {contactSent ? (
-                    <div className="rounded-xl border border-[#cf9e61]/30 bg-[#cf9e61]/10 p-5 text-sm text-white/85">
-                      Message received. Our roastery desk responds within one business day.
-                    </div>
-                  ) : (
-                    <form
-                      className="space-y-4"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        setContactSent(true);
-                      }}
-                    >
-                      <div>
-                        <label className="block text-xs text-white/60 mb-1.5">Email</label>
-                        <input
-                          type="email"
-                          required
-                          placeholder="you@studio.com"
-                          className="w-full rounded-xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-sm text-white placeholder:text-white/35 focus:border-[#cf9e61] focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-white/60 mb-1.5">Note</label>
-                        <textarea
-                          required
-                          rows={3}
-                          placeholder="Stockist inquiry, tasting boxes, or late-night feedback..."
-                          className="w-full rounded-xl border border-white/15 bg-white/5 px-3.5 py-2.5 text-sm text-white placeholder:text-white/35 focus:border-[#cf9e61] focus:outline-none"
-                        />
-                      </div>
-                      <button
-                        type="submit"
-                        className="w-full h-11 rounded-full bg-[#d0a473] text-[#15100a] text-sm font-semibold hover:brightness-105 transition cursor-pointer"
-                      >
-                        Send Message
-                      </button>
-                    </form>
-                  )}
-                  <div className="pt-3 border-t border-white/10 text-xs text-white/55">
-                    Wholesale &amp; Press · hello@nocturnebrew.example
-                  </div>
                 </div>
               )}
             </div>
 
             <div className="pt-6 text-xs text-white/40">
-              Nocturne Cold Brew · 330ml Tall Cans
+              کافه و برشته‌کاری نوکتورن · سری سرددم ۳۳۰ میلی‌لیتر
             </div>
           </div>
         </div>
